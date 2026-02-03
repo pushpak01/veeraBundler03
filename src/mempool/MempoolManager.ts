@@ -6,14 +6,16 @@ export class MempoolManager {
     private db: DatabaseManager;
     private inMemoryMempool: Map<string, UserOperation> = new Map();
     private senderNonces: Map<string, Set<string>> = new Map();
-    private historyOps: Array<{
+    private pendingOps: Array<{
         hash: string;
         status: string;
         bundledAt: string;
         transactionHash?: string;
         entryPoint?: string;
+        maxFeePerGas?: bigint;
+        effectiveGasPrice?: bigint;
     }> = [];
-    private pendingOps: Array<{
+    private historyOps: Array<{
         hash: string;
         status: string;
         bundledAt: string;
@@ -42,7 +44,8 @@ export class MempoolManager {
                     maxFeePerGas: op.max_fee_per_gas,
                     maxPriorityFeePerGas: op.max_priority_fee_per_gas,
                     paymasterAndData: op.paymaster_and_data || '0x',
-                    signature: op.signature
+                    signature: op.signature,
+                    status: 'pending'
                 };
 
                 this.inMemoryMempool.set(op.user_op_hash, userOp);
@@ -53,12 +56,14 @@ export class MempoolManager {
                 nonces.add(userOp.nonce);
                 this.senderNonces.set(sender, nonces);
 
-                // Add to pending tracking
+                // Add to pending tracking with gas price info
+                const maxFeePerGas = BigInt(userOp.maxFeePerGas || '0');
                 this.pendingOps.push({
                     hash: op.user_op_hash,
                     status: 'pending',
                     bundledAt: new Date().toISOString(),
-                    entryPoint: op.entry_point
+                    entryPoint: op.entry_point,
+                    maxFeePerGas
                 });
             }
 
@@ -90,12 +95,14 @@ export class MempoolManager {
         nonces.add(userOp.nonce);
         this.senderNonces.set(sender, nonces);
 
-        // Add to pending tracking
+        // Add to pending tracking with gas price info
+        const maxFeePerGas = BigInt(userOp.maxFeePerGas || '0');
         this.pendingOps.push({
             hash: userOpHash,
             status: 'pending',
             bundledAt: new Date().toISOString(),
-            entryPoint
+            entryPoint,
+            maxFeePerGas
         });
 
         // Persist to database
@@ -105,6 +112,48 @@ export class MempoolManager {
     // ✅ ADD THIS METHOD - Required by SendUserOperationMethod
     async addUserOperation(userOp: UserOperation, userOpHash: string, entryPoint: string): Promise<void> {
         await this.add(userOp, userOpHash, entryPoint);
+    }
+
+    /**
+     * Get all UserOperations sorted by effective gas price (descending)
+     */
+    getAllSortedByGasPrice(baseFee: bigint): UserOperation[] {
+        const userOps = Array.from(this.inMemoryMempool.values());
+
+        // Sort by potential profitability
+        return userOps.sort((a, b) => {
+            const aMaxFee = BigInt(a.maxFeePerGas);
+            const bMaxFee = BigInt(b.maxFeePerGas);
+            const aPriority = BigInt(a.maxPriorityFeePerGas);
+            const bPriority = BigInt(b.maxPriorityFeePerGas);
+
+            // Calculate effective gas price (EntryPoint formula)
+            const aEffective = aMaxFee < (aPriority + baseFee) ? aMaxFee : aPriority + baseFee;
+            const bEffective = bMaxFee < (bPriority + baseFee) ? bMaxFee : bPriority + baseFee;
+
+            // Sort descending
+            if (bEffective > aEffective) return 1;
+            if (bEffective < aEffective) return -1;
+            return 0;
+        });
+    }
+
+    /**
+     * Get UserOperations that are ready for bundling
+     */
+    getReadyForBundling(baseFee: bigint, maxOps: number = 10): UserOperation[] {
+        const sorted = this.getAllSortedByGasPrice(baseFee);
+
+        // Filter out ops with insufficient gas price
+        const minGasPrice = BigInt('55000000000'); // 55 gwei minimum for Sonic
+        const readyOps = sorted.filter(op => {
+            const maxFee = BigInt(op.maxFeePerGas);
+            const priority = BigInt(op.maxPriorityFeePerGas);
+            const effective = maxFee < (priority + baseFee) ? maxFee : priority + baseFee;
+            return effective >= minGasPrice;
+        });
+
+        return readyOps.slice(0, maxOps);
     }
 
     get(userOpHash: string): UserOperation | undefined {
@@ -297,5 +346,36 @@ export class MempoolManager {
             pending: this.pendingOps.length,
             history: this.historyOps.length
         };
+    }
+
+    /**
+     * Get gas price statistics for pending operations
+     */
+    getGasPriceStats(): {
+        min: bigint;
+        max: bigint;
+        avg: bigint;
+        count: number;
+    } {
+        const pending = this.pendingOps.filter(op => op.status === 'pending');
+
+        if (pending.length === 0) {
+            return { min: 0n, max: 0n, avg: 0n, count: 0 };
+        }
+
+        let total = 0n;
+        let min = pending[0].maxFeePerGas || 0n;
+        let max = pending[0].maxFeePerGas || 0n;
+
+        for (const op of pending) {
+            const price = op.maxFeePerGas || 0n;
+            total += price;
+            if (price < min) min = price;
+            if (price > max) max = price;
+        }
+
+        const avg = total / BigInt(pending.length);
+
+        return { min, max, avg, count: pending.length };
     }
 }

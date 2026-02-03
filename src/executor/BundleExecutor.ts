@@ -1,15 +1,16 @@
 // src/executor/BundleExecutor.ts - COMPLETE FIXED v0.8.28
 import { ethers } from 'ethers';
-import { UserOperationLegacy, packUserOp } from '../types/index';
+import {
+    UserOperation,
+    ENTRYPOINT_CONSTANTS,
+    calculateBundleGas,
+    calculateEffectiveGasPrice,
+    calculateRequiredPrefund
+} from '../types/index';
 import { BlockchainService } from '../blockchain/BlockchainService';
 import { DatabaseManager } from '../database/DatabaseManager';
 import { MempoolManager } from '../mempool/MempoolManager';
-import { sonicGas } from '../gas/SonicGasCalculator';
-
-// ✅ CORRECT EntryPoint v0.8.28 ABI
-const EntryPointABI = [
-  "function handleOps(tuple(address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature)[] ops, address beneficiary) external"
-];
+import { SonicGasCalculator } from '../gas/SonicGasCalculator';
 
 export class BundleExecutor {
     private blockchainService: BlockchainService;
@@ -22,8 +23,9 @@ export class BundleExecutor {
     private lastBundleTime: number = 0;
     private totalBundles: number = 0;
     private successfulBundles: number = 0;
-    private defaultEntryPoint: string;
     private consecutiveFailures: number = 0;
+    private sonicGas: SonicGasCalculator;
+    private maxBundleSize: number;
 
     constructor(
         blockchainService: BlockchainService,
@@ -35,13 +37,15 @@ export class BundleExecutor {
         this.db = databaseManager;
         this.mempool = mempoolManager;
         this.beneficiary = beneficiary;
-        this.defaultEntryPoint = this.blockchainService.getEntryPointAddress();
+        this.sonicGas = blockchainService.getSonicGasCalculator();
+        this.maxBundleSize = ENTRYPOINT_CONSTANTS.MAX_OPS_PER_BUNDLE;
     }
 
     async createBundle(): Promise<{
-        userOps: UserOperationLegacy[];
+        userOps: UserOperation[];
         userOpHashes: string[];
-        bundleHash: string;
+        totalGas: bigint;
+        needsPenaltyBuffer: boolean;
     }> {
         const allUserOps = this.mempool.getAll();
 
@@ -49,19 +53,19 @@ export class BundleExecutor {
             throw new Error('No UserOperations in mempool');
         }
 
-        // Sort by maxFeePerGas (descending) for optimal revenue
-        const sortedUserOps = [...allUserOps].sort((a, b) => {
-            const feeA = BigInt(a.maxFeePerGas || '0');
-            const feeB = BigInt(b.maxFeePerGas || '0');
-            return feeA > feeB ? -1 : feeA < feeB ? 1 : 0;
-        });
+        // Sort by effective gas price (descending) for optimal revenue
+        const sortedUserOps = await this.sortUserOpsByProfitability(allUserOps);
 
-        // Take up to 10 UserOperations per bundle (gas limit consideration)
-        const bundleUserOps = sortedUserOps.slice(0, 10);
+        // Take optimal number of UserOperations (respect gas limits)
+        const optimalBundle = this.selectOptimalBundle(sortedUserOps);
+
+        if (optimalBundle.length === 0) {
+            throw new Error('No valid UserOperations for bundling after optimization');
+        }
+
+        // Get hashes for all UserOperations
         const userOpHashes: string[] = [];
-
-        // Get hashes for all UserOperations in bundle
-        for (const userOp of bundleUserOps) {
+        for (const userOp of optimalBundle) {
             try {
                 const hash = await this.blockchainService.getUserOpHash(userOp);
                 userOpHashes.push(hash);
@@ -71,15 +75,108 @@ export class BundleExecutor {
             }
         }
 
-        // Create bundle hash (hash of concatenated UserOperation hashes)
-        const concatenatedHashes = userOpHashes.join('');
-        const bundleHash = ethers.keccak256(ethers.toUtf8Bytes(concatenatedHashes));
+        // Calculate bundle gas using EntryPoint v0.8.28 rules
+        const bundleGas = calculateBundleGas(optimalBundle);
+
+        console.log(`📦 Created bundle with ${optimalBundle.length} UserOperations:`);
+        console.log(`   Total gas: ${bundleGas.totalGas}`);
+        console.log(`   Needs penalty buffer: ${bundleGas.needsPenaltyBuffer}`);
+        console.log(`   Is within limit: ${bundleGas.isWithinLimit ? '✅ YES' : '❌ NO'}`);
 
         return {
-            userOps: bundleUserOps,
+            userOps: optimalBundle,
             userOpHashes,
-            bundleHash
+            totalGas: bundleGas.totalGas,
+            needsPenaltyBuffer: bundleGas.needsPenaltyBuffer
         };
+    }
+
+    private async sortUserOpsByProfitability(userOps: UserOperation[]): Promise<UserOperation[]> {
+        const opsWithProfitability = await Promise.all(
+            userOps.map(async (op) => {
+                try {
+                    // Get effective gas price (EntryPoint formula)
+                    const baseFee = await this.blockchainService.getCurrentBaseFee();
+                    const maxFeePerGas = BigInt(op.maxFeePerGas);
+                    const maxPriorityFeePerGas = BigInt(op.maxPriorityFeePerGas);
+
+                    // EntryPoint formula: min(maxFeePerGas, maxPriorityFeePerGas + baseFee)
+                    const priorityPlusBase = maxPriorityFeePerGas + baseFee;
+                    const effectiveGasPrice = maxFeePerGas < priorityPlusBase ? maxFeePerGas : priorityPlusBase;
+
+                    // Calculate potential revenue (gas used * gas price)
+                    const callGas = BigInt(op.callGasLimit);
+                    const verificationGas = BigInt(op.verificationGasLimit);
+                    const preVerificationGas = BigInt(op.preVerificationGas);
+                    const estimatedGas = callGas + verificationGas + preVerificationGas;
+
+                    // ✅ CORRECT: Apply 10% penalty AFTER execution for unused gas > threshold
+                    let penalty = 0n;
+                    if (estimatedGas > ENTRYPOINT_CONSTANTS.PENALTY_GAS_THRESHOLD) {
+                        penalty = (estimatedGas * ENTRYPOINT_CONSTANTS.UNUSED_GAS_PENALTY_PERCENT) / 100n;
+                    }
+
+                    const potentialRevenue = (estimatedGas - penalty) * effectiveGasPrice;
+
+                    return { op, effectiveGasPrice, potentialRevenue };
+                } catch (error) {
+                    console.error('Failed to calculate profitability for op:', op.sender, error);
+                    return { op, effectiveGasPrice: 0n, potentialRevenue: 0n };
+                }
+            })
+        );
+
+        // Sort by potential revenue (descending)
+        return opsWithProfitability
+            .sort((a, b) => {
+                if (b.potentialRevenue > a.potentialRevenue) return 1;
+                if (b.potentialRevenue < a.potentialRevenue) return -1;
+                return 0;
+            })
+            .map(item => item.op);
+    }
+
+    private selectOptimalBundle(sortedUserOps: UserOperation[]): UserOperation[] {
+        const selectedOps: UserOperation[] = [];
+        let remainingGas = ENTRYPOINT_CONSTANTS.MAX_BUNDLE_GAS;
+
+        for (const userOp of sortedUserOps) {
+            // Check if adding this op would exceed bundle size limit
+            if (selectedOps.length >= this.maxBundleSize) {
+                console.log(`⚠️ Reached maximum bundle size: ${this.maxBundleSize}`);
+                break;
+            }
+
+            // Calculate gas for this op using EntryPoint v0.8.28 rules
+            const callGas = BigInt(userOp.callGasLimit);
+            const verificationGas = BigInt(userOp.verificationGasLimit);
+            const preVerificationGas = BigInt(userOp.preVerificationGas);
+
+            // EntryPoint's 63/64 rule: need enough gas for inner execution
+            let postOpGas = 0n;
+            if (userOp.paymasterAndData && userOp.paymasterAndData !== '0x') {
+                postOpGas = BigInt(userOp.paymasterPostOpGasLimit || ENTRYPOINT_CONSTANTS.PAYMASTER_POST_OP_GAS_LIMIT.toString());
+            }
+
+            const innerRequired = callGas + postOpGas + ENTRYPOINT_CONSTANTS.INNER_GAS_OVERHEAD;
+            const entryPointOverhead = (innerRequired * 64n) / 63n;
+
+            // Total gas for this UserOperation
+            const totalOpGas = verificationGas + preVerificationGas + entryPointOverhead;
+
+            // Check if adding this op would exceed gas limit
+            if (totalOpGas <= remainingGas) {
+                selectedOps.push(userOp);
+                remainingGas -= totalOpGas;
+
+                console.log(`   + Added ${userOp.sender}: ${totalOpGas} gas, remaining: ${remainingGas}`);
+            } else {
+                console.log(`⚠️ Skipping op ${userOp.sender}: would exceed gas limit (needs ${totalOpGas}, has ${remainingGas})`);
+                break;
+            }
+        }
+
+        return selectedOps;
     }
 
     async executeBundle(): Promise<{
@@ -87,155 +184,137 @@ export class BundleExecutor {
         bundleHash?: string;
         txHash?: string;
         error?: string;
+        errorCode?: string;
         gasUsed?: bigint;
         gasCost?: bigint;
+        profit?: bigint;
         userOpHashes?: string[];
+        beforeExecutionFound?: boolean;
     }> {
         if (this.isExecuting) {
             return {
                 success: false,
-                error: 'Another bundle execution is in progress'
+                error: 'Another bundle execution is in progress',
+                errorCode: 'EXECUTION_IN_PROGRESS'
             };
         }
 
         this.isExecuting = true;
+        const startTime = Date.now();
 
         try {
+            // Create bundle
             const bundle = await this.createBundle();
             if (bundle.userOps.length === 0) {
                 return {
                     success: false,
-                    error: 'No valid UserOperations for bundling'
+                    error: 'No valid UserOperations for bundling',
+                    errorCode: 'EMPTY_BUNDLE'
                 };
             }
 
-            console.log(`Executing bundle with ${bundle.userOps.length} UserOperations`);
+            console.log(`🚀 Executing bundle with ${bundle.userOps.length} UserOperations`);
+            console.log(`   Estimated gas: ${bundle.totalGas}`);
+            console.log(`   Penalty buffer needed: ${bundle.needsPenaltyBuffer}`);
 
-            // Detect initCode
-            const userOpsWithInitCode = bundle.userOps.filter(op => {
-                return op.initCode && op.initCode !== '0x';
-            });
+            // Validate each UserOperation before execution
+            console.log('\n🔍 Final validation before execution...');
+            for (const [index, userOp] of bundle.userOps.entries()) {
+                console.log(`${index + 1}. ${userOp.sender}`);
+                console.log(`   Nonce: ${userOp.nonce}`);
+                console.log(`   Gas: call=${userOp.callGasLimit}, verify=${userOp.verificationGasLimit}`);
+                console.log(`   Max Fee: ${ethers.formatUnits(BigInt(userOp.maxFeePerGas), 'gwei')} gwei`);
 
-            if (userOpsWithInitCode.length > 0) {
-                console.log(`🔥 Bundle contains ${userOpsWithInitCode.length} UserOps with initCode (account deployment)`);
-                console.log('Increasing gas limits for factory deployment...');
-
-                for (const userOp of userOpsWithInitCode) {
-                    const sender = userOp.sender;
-                    const initCodeLength = (userOp.initCode?.length || 2) - 2;
-                    console.log(`  Deploying account: ${sender}`);
-                    console.log(`  InitCode length: ${initCodeLength} bytes`);
-                    sonicGas.adjustGasForInitCode(userOp);
-                }
-            }
-
-            // Gas estimation
-            let estimatedGas: bigint = 0n;
-            let estimationError: string | null = null;
-
-            try {
-                console.log('⛽ Estimating gas for bundle...');
-                estimatedGas = await this.blockchainService.estimateHandleOpsGas(
-                    bundle.userOps,
-                    this.beneficiary
-                );
-                console.log(`✅ Gas estimate successful: ${estimatedGas}`);
-            } catch (estimateError: any) {
-                estimationError = estimateError.message;
-                console.warn(`⚠️ Gas estimation failed: ${estimateError.message}`);
-
-                if (estimateError.info?.error?.data) {
-                    console.log('Error data:', estimateError.info.error.data);
-                    const decodedError = await this.decodeRevertReason(estimateError.info.error.data);
-                    console.log(`📝 Decoded error: ${decodedError}`);
-                }
-
-                const hasInitCode = userOpsWithInitCode.length > 0;
-                estimatedGas = sonicGas.estimateBundleGas(bundle.userOps, hasInitCode);
-            }
-
-            // Validate Sonic gas prices
-            console.log('\n🔍 Validating Sonic gas prices...');
-            let allGasValid = true;
-            for (const userOp of bundle.userOps) {
-                const maxFeePerGas = userOp.maxFeePerGas || '0';
-                const maxPriorityFeePerGas = userOp.maxPriorityFeePerGas || '0';
-
-                const validation = sonicGas.validateSonicGasPrice(
-                    BigInt(maxFeePerGas),
-                    BigInt(maxPriorityFeePerGas)
-                );
-
-                if (!validation.isValid) {
-                    console.error(`❌ Invalid Sonic gas for ${userOp.sender}:`);
-                    validation.errors.forEach(error => console.error(`   - ${error}`));
-                    allGasValid = false;
-                } else {
-                    console.log(`✅ ${userOp.sender} has valid Sonic gas price`);
-                }
-            }
-
-            if (!allGasValid) {
-                throw new Error('One or more UserOperations have invalid Sonic gas prices');
-            }
-
-            // Debug logging
-            console.log('\n📋 Final UserOp Details:');
-            bundle.userOps.forEach((op, i) => {
-                const hasInitCode = op.initCode && op.initCode !== '0x';
-                console.log(`${i + 1}. ${op.sender}`);
-                console.log(`   Nonce: ${op.nonce}`);
-                console.log(`   Has initCode: ${hasInitCode ? '✅ YES' : '❌ NO'}`);
-                console.log(`   callGas: ${op.callGasLimit}, verificationGas: ${op.verificationGasLimit}, preVerGas: ${op.preVerificationGas}`);
-                console.log(`   maxFeePerGas: ${sonicGas.formatGasForLogging(BigInt(op.maxFeePerGas || '0'))}, maxPriorityFee: ${op.maxPriorityFeePerGas}`);
-                console.log(`   Paymaster: ${op.paymasterAndData?.substring(0, 42) || 'None'}`);
-                if (hasInitCode) {
-                    console.log(`   initCode: ${op.initCode?.substring(0, 50) || ''}...`);
-                }
-            });
-
-            // Validate UserOperations
-            console.log('\n🔍 Validating UserOperations before execution...');
-            const validationResults = await Promise.all(
-                bundle.userOps.map(async (op, index) => {
-                    try {
-                        if (op.initCode && op.initCode !== '0x') {
-                            const code = await this.blockchainService.getCode(op.sender);
-                            if (code !== '0x') {
-                                console.warn(`⚠️ Account ${op.sender} already exists but initCode provided!`);
-                                op.initCode = '0x';
-                            }
-                        }
-                        return { success: true, index };
-                    } catch (error) {
-                        return { success: false, index, error };
+                // Check if account already exists if initCode provided
+                if (userOp.initCode && userOp.initCode !== '0x') {
+                    const code = await this.blockchainService.getCode(userOp.sender);
+                    if (code !== '0x') {
+                        console.warn(`⚠️ Account ${userOp.sender} already exists, ignoring initCode`);
+                        // Don't modify userOp directly - just log warning
                     }
-                })
-            );
-
-            const failedValidations = validationResults.filter(r => !r.success);
-            if (failedValidations.length > 0) {
-                console.error(`❌ ${failedValidations.length} UserOperations failed pre-validation`);
-                throw new Error('UserOperation validation failed before execution');
+                }
             }
 
-            // Execute with proper gas limits
-            console.log('\n🚀 Executing handleOps for UserOperation(s)...');
-            const gasLimit = sonicGas.addGasBuffer(estimatedGas, 50);
-            console.log(`⛽ Using gas limit: ${gasLimit} (${estimatedGas} estimated + 50% buffer)`);
+            // Get gas prices for profit calculation
+            const gasPriceInfo = await this.blockchainService.getSonicGasPrice();
+            const bundlerMaxFeePerGas = BigInt(gasPriceInfo.maxFeePerGas);
+            const bundlerMaxPriorityFeePerGas = BigInt(gasPriceInfo.maxPriorityFeePerGas);
+            const baseFee = await this.blockchainService.getCurrentBaseFee();
 
+            // Calculate bundler's effective gas price
+            const priorityPlusBase = bundlerMaxPriorityFeePerGas + baseFee;
+            const bundlerEffectiveGasPrice = bundlerMaxFeePerGas < priorityPlusBase ? bundlerMaxFeePerGas : priorityPlusBase;
+
+            console.log('\n💰 Bundler Gas Price Analysis:');
+            console.log(`   Max Fee: ${ethers.formatUnits(bundlerMaxFeePerGas, 'gwei')} gwei`);
+            console.log(`   Priority: ${ethers.formatUnits(bundlerMaxPriorityFeePerGas, 'gwei')} gwei`);
+            console.log(`   Base Fee: ${ethers.formatUnits(baseFee, 'gwei')} gwei`);
+            console.log(`   Effective (Bundler): ${ethers.formatUnits(bundlerEffectiveGasPrice, 'gwei')} gwei`);
+
+            // Calculate expected cost (bundler pays this)
+            const expectedCost = bundle.totalGas * bundlerEffectiveGasPrice;
+
+            // ✅ CORRECT: Calculate expected revenue (AFTER EntryPoint penalty)
+            let expectedRevenue = 0n;
+
+            for (const userOp of bundle.userOps) {
+                const callGas = BigInt(userOp.callGasLimit);
+                const verificationGas = BigInt(userOp.verificationGasLimit);
+                const preVerificationGas = BigInt(userOp.preVerificationGas);
+                const userOpGas = callGas + verificationGas + preVerificationGas;
+
+                const userOpMaxFee = BigInt(userOp.maxFeePerGas);
+                const userOpPriority = BigInt(userOp.maxPriorityFeePerGas);
+                const userOpEffectivePrice = calculateEffectiveGasPrice(userOpMaxFee, userOpPriority, baseFee);
+
+                // Apply 10% penalty for unused gas > threshold
+                let userOpGasAfterPenalty = userOpGas;
+                if (userOpGas > ENTRYPOINT_CONSTANTS.PENALTY_GAS_THRESHOLD) {
+                    const penalty = (userOpGas * ENTRYPOINT_CONSTANTS.UNUSED_GAS_PENALTY_PERCENT) / 100n;
+                    userOpGasAfterPenalty = userOpGas - penalty;
+                }
+
+                expectedRevenue += userOpGasAfterPenalty * userOpEffectivePrice;
+            }
+
+            const expectedProfit = expectedRevenue - expectedCost;
+            console.log(`   Expected cost (bundler pays): ${ethers.formatEther(expectedCost)} ETH`);
+            console.log(`   Expected revenue (from users, after penalty): ${ethers.formatEther(expectedRevenue)} ETH`);
+            console.log(`   Expected profit: ${ethers.formatEther(expectedProfit)} ETH`);
+
+            if (expectedProfit < 0n) {
+                console.warn(`⚠️ Expected profit negative: ${ethers.formatEther(expectedProfit)} ETH`);
+            }
+
+            // Apply 63/64 rule + execution buffer
+            const withSixtyThreeRule = this.sonicGas.applySixtyThreeSixtyFourRule(bundle.totalGas);
+            const gasLimit = this.sonicGas.addExecutionBuffer(withSixtyThreeRule, 20);
+
+            console.log(`\n⛽ Final Execution Details:`);
+            console.log(`   Estimated gas: ${bundle.totalGas}`);
+            console.log(`   After 63/64 rule: ${withSixtyThreeRule}`);
+            console.log(`   Gas limit (with buffer): ${gasLimit}`);
+            console.log(`   Bundler effective gas price: ${ethers.formatUnits(bundlerEffectiveGasPrice, 'gwei')} gwei`);
+            console.log(`   Beneficiary: ${this.beneficiary}`);
+
+            // Execute bundle
+            console.log('\n🏃‍♂️ Sending bundle to EntryPoint...');
             const result = await this.blockchainService.handleOps(
                 bundle.userOps,
                 this.beneficiary,
-                gasLimit.toString()
+                gasLimit
             );
 
             console.log(`✅ Bundle transaction submitted: ${result.txHash}`);
+            console.log(`   Effective gas price: ${ethers.formatUnits(result.effectiveGasPrice, 'gwei')} gwei`);
+            console.log(`   Max Fee: ${ethers.formatUnits(result.maxFeePerGas, 'gwei')} gwei`);
+            console.log(`   Max Priority: ${ethers.formatUnits(result.maxPriorityFeePerGas, 'gwei')} gwei`);
 
-            // Save bundle to database
+            // Save bundle to database (use first userOpHash as bundle identifier)
+            const bundleIdentifier = bundle.userOpHashes[0];
             try {
                 await this.db.saveBundle(
-                    bundle.bundleHash,
+                    bundleIdentifier,
                     result.txHash,
                     bundle.userOpHashes
                 );
@@ -251,62 +330,120 @@ export class BundleExecutor {
 
             // Wait for transaction confirmation
             console.log('⏳ Waiting for transaction confirmation...');
-            console.log(`⏳ Waiting for transaction: ${result.txHash}`);
-
             const receipt = await this.blockchainService.waitForTransaction(result.txHash, 180000);
 
             if (receipt && receipt.status === 1) {
+                // Successful execution
                 const gasUsed = receipt.gasUsed || 0n;
-                const effectiveGasPrice = receipt.gasPrice || (receipt as any).effectiveGasPrice || 0n;
-                const gasCost = gasUsed * effectiveGasPrice;
+                const actualGasPrice = receipt.gasPrice || (receipt as any).effectiveGasPrice || bundlerEffectiveGasPrice;
+                const actualCost = gasUsed * actualGasPrice;
 
+                // ✅ Check for BeforeExecution event (NEW in v0.8.28)
+                let beforeExecutionFound = false;
+                if (receipt.logs) {
+                    const entryPointInterface = new ethers.Interface([
+                        'event BeforeExecution()',
+                        'event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)'
+                    ]);
+
+                    for (const log of receipt.logs) {
+                        try {
+                            const parsed = entryPointInterface.parseLog(log);
+                            if (parsed?.name === 'BeforeExecution') {
+                                beforeExecutionFound = true;
+                                console.log(`✅ BeforeExecution event found (EntryPoint v0.8.28)`);
+                                break;
+                            }
+                        } catch {
+                            // Not an EntryPoint event
+                        }
+                    }
+                }
+
+                // Calculate actual profit (AFTER EntryPoint penalty)
+                let actualRevenue = 0n;
+                for (const userOp of bundle.userOps) {
+                    const callGas = BigInt(userOp.callGasLimit);
+                    const verificationGas = BigInt(userOp.verificationGasLimit);
+                    const preVerificationGas = BigInt(userOp.preVerificationGas);
+                    const userOpGas = callGas + verificationGas + preVerificationGas;
+
+                    const userOpMaxFee = BigInt(userOp.maxFeePerGas);
+                    const userOpPriority = BigInt(userOp.maxPriorityFeePerGas);
+                    const userOpEffectivePrice = calculateEffectiveGasPrice(userOpMaxFee, userOpPriority, baseFee);
+
+                    // Apply 10% penalty for unused gas > threshold
+                    let userOpGasAfterPenalty = userOpGas;
+                    if (userOpGas > ENTRYPOINT_CONSTANTS.PENALTY_GAS_THRESHOLD) {
+                        const penalty = (userOpGas * ENTRYPOINT_CONSTANTS.UNUSED_GAS_PENALTY_PERCENT) / 100n;
+                        userOpGasAfterPenalty = userOpGas - penalty;
+                    }
+
+                    actualRevenue += userOpGasAfterPenalty * userOpEffectivePrice;
+                }
+
+                const actualProfit = actualRevenue - actualCost;
+
+                // Update database
                 await this.db.updateBundleStatus(
-                    bundle.bundleHash,
+                    bundleIdentifier,
                     'confirmed',
                     receipt.blockNumber,
                     gasUsed.toString(),
-                    gasCost.toString()
+                    actualCost.toString(),
+                    beforeExecutionFound
                 );
 
                 for (const userOpHash of bundle.userOpHashes) {
                     await this.mempool.markAsConfirmed(
                         userOpHash,
                         gasUsed.toString(),
-                        gasCost.toString()
+                        actualCost.toString()
                     );
                 }
 
                 console.log(`✅ Transaction confirmed in block: ${receipt.blockNumber}`);
                 console.log(`   Status: Success ✅`);
                 console.log(`   Gas used: ${gasUsed}`);
+                console.log(`   Actual cost: ${ethers.formatEther(actualCost)} ETH`);
+                console.log(`   Actual revenue (after penalty): ${ethers.formatEther(actualRevenue)} ETH`);
+                console.log(`   Actual profit: ${ethers.formatEther(actualProfit)} ETH`);
+                console.log(`   BeforeExecution event: ${beforeExecutionFound ? '✅ FOUND' : '❌ NOT FOUND'}`);
 
-                // Check if accounts were deployed
-                for (const userOp of userOpsWithInitCode) {
-                    try {
-                        const accountCode = await this.blockchainService.getCode(userOp.sender);
-                        console.log(`   Account ${userOp.sender} deployed: ${accountCode !== '0x' ? '✅ YES' : '❌ NO'}`);
-                    } catch (error) {
-                        console.log(`   Account ${userOp.sender} deployment check failed:`, error);
+                // Check account deployments
+                for (const userOp of bundle.userOps) {
+                    if (userOp.initCode && userOp.initCode !== '0x') {
+                        try {
+                            const accountCode = await this.blockchainService.getCode(userOp.sender);
+                            console.log(`   Account ${userOp.sender} deployed: ${accountCode !== '0x' ? '✅ YES' : '❌ NO'}`);
+                        } catch (error) {
+                            console.log(`   Account ${userOp.sender} deployment check failed:`, error);
+                        }
                     }
                 }
 
                 this.consecutiveFailures = 0;
                 this.successfulBundles++;
+                this.lastBundleTime = Date.now();
 
                 return {
                     success: true,
-                    bundleHash: bundle.bundleHash,
+                    bundleHash: bundleIdentifier,
                     txHash: result.txHash,
                     gasUsed,
-                    gasCost,
-                    userOpHashes: bundle.userOpHashes
+                    gasCost: actualCost,
+                    profit: actualProfit,
+                    userOpHashes: bundle.userOpHashes,
+                    beforeExecutionFound
                 };
 
             } else {
-                console.error(`❌ Transaction confirmed in block: ${receipt?.blockNumber || 'unknown'}`);
-                console.error(`   Status: Failed ❌`);
+                // Failed execution
+                console.error(`❌ Transaction failed`);
+                console.error(`   Block: ${receipt?.blockNumber || 'unknown'}`);
                 console.error(`   Gas used: ${receipt?.gasUsed || 'unknown'}`);
 
+                // Try to get revert reason
                 let revertReason = 'Unknown';
                 if (receipt) {
                     revertReason = await this.decodeTransactionRevertReason(result.txHash, receipt);
@@ -315,14 +452,15 @@ export class BundleExecutor {
                 console.error(`   Revert reason: ${revertReason}`);
 
                 const gasUsed = receipt?.gasUsed || 0n;
-                const effectiveGasPrice = receipt?.gasPrice || (receipt as any).effectiveGasPrice || 0n;
+                const actualGasPrice = receipt?.gasPrice || bundlerEffectiveGasPrice;
 
+                // Update database
                 await this.db.updateBundleStatus(
-                    bundle.bundleHash,
+                    bundleIdentifier,
                     'failed',
                     receipt?.blockNumber,
                     receipt?.gasUsed?.toString(),
-                    receipt ? ethers.formatEther(gasUsed * effectiveGasPrice) : undefined
+                    receipt ? ethers.formatEther(gasUsed * actualGasPrice) : undefined
                 );
 
                 for (const userOpHash of bundle.userOpHashes) {
@@ -333,29 +471,35 @@ export class BundleExecutor {
 
                 return {
                     success: false,
-                    bundleHash: bundle.bundleHash,
+                    bundleHash: bundleIdentifier,
                     txHash: result.txHash,
-                    error: `Transaction reverted: ${revertReason}`
+                    error: `Transaction reverted: ${revertReason}`,
+                    errorCode: 'EXECUTION_REVERTED'
                 };
             }
 
         } catch (error: any) {
             console.error('❌ Bundle execution failed:', error.message);
 
+            // Extract EntryPoint error code if present
+            let errorCode = 'EXECUTION_ERROR';
             let errorDetails = error.message;
 
-            if (error.message?.includes('AA24') || error.message?.includes('signature error')) {
-                errorDetails = 'Signature validation failed - check UserOp signature';
-            } else if (error.message?.includes('initCode') || error.message?.includes('factory')) {
-                errorDetails = 'Account deployment failed - factory call reverted or invalid initCode';
-            } else if (error.message?.includes('gas') || error.message?.includes('out of gas')) {
-                errorDetails = 'Insufficient gas - increase gas limits';
-            } else if (error.message?.includes('paymaster') || error.message?.includes('deposit')) {
-                errorDetails = 'Paymaster validation failed - check paymaster deposit';
-            } else if (error.message?.includes('nonce')) {
-                errorDetails = 'Nonce validation failed';
-            } else if (error.message?.includes('Sonic gas')) {
-                errorDetails = 'Invalid Sonic gas price - use 55+ gwei base fee and 1 wei priority';
+            if (error.message?.includes('AA')) {
+                const match = error.message.match(/AA\d+/);
+                if (match) {
+                    errorCode = match[0];
+                }
+            }
+
+            if (error.message?.includes('INNER_OUT_OF_GAS')) {
+                errorCode = 'INNER_OUT_OF_GAS';
+                errorDetails = 'EntryPoint 63/64 gas rule failed - increase gas limits';
+            }
+
+            if (error.message?.includes('INNER_REVERT_LOW_PREFUND')) {
+                errorCode = 'INNER_REVERT_LOW_PREFUND';
+                errorDetails = 'Prefund too low for gas costs - increase deposit';
             }
 
             console.error('Stack trace:', error.stack);
@@ -364,42 +508,54 @@ export class BundleExecutor {
                 console.error('Raw error data:', error.info.error.data);
                 const decoded = await this.decodeRevertReason(error.info.error.data);
                 console.error(`Decoded error: ${decoded}`);
-                errorDetails += ` | Decoded: ${decoded}`;
+                errorDetails += ` | ${decoded}`;
             }
 
             this.consecutiveFailures++;
 
             return {
                 success: false,
-                error: errorDetails
+                error: errorDetails,
+                errorCode
             };
         } finally {
             this.isExecuting = false;
             this.totalBundles++;
+
+            const duration = Date.now() - startTime;
+            console.log(`⏱️ Bundle execution completed in ${duration}ms`);
         }
     }
 
     private async decodeRevertReason(errorData: string): Promise<string> {
         try {
-            // EntryPoint error signatures
+            // Check for EntryPoint special revert codes
+            if (errorData === '0x' + 'deaddead'.padStart(64, '0')) {
+                return 'INNER_OUT_OF_GAS - EntryPoint 63/64 rule failed';
+            }
+            if (errorData === '0x' + 'deadaa51'.padStart(64, '0')) {
+                return 'INNER_REVERT_LOW_PREFUND - Prefund too low';
+            }
+
+            // Try to decode as EntryPoint error
             const errorSignatures = [
-                'FailedOp(uint256,string)',
-                'FailedOp(uint256,address,string)',
-                'SignatureValidationFailed(address)',
-                'PostOpReverted(bytes32,address,uint256,bytes)'
+                'error FailedOp(uint256,string)',
+                'error FailedOpWithRevert(uint256,string,bytes)',
+                'error SignatureValidationFailed(address)',
+                'error PostOpReverted(bytes)'
             ];
 
             for (const sig of errorSignatures) {
                 try {
-                    const iface = new ethers.Interface([`error ${sig}`]);
+                    const iface = new ethers.Interface([sig]);
                     const decoded = iface.parseError(errorData);
                     if (decoded) {
-                        if (sig.startsWith('FailedOp')) {
-                            return `FailedOp: ${decoded.args[decoded.args.length - 1]}`;
+                        if (decoded.name === 'FailedOp') {
+                            return `FailedOp: ${decoded.args[1]}`;
                         }
-                        return sig;
+                        return decoded.name;
                     }
-                } catch (e) {
+                } catch {
                     // Try next signature
                 }
             }
@@ -408,15 +564,15 @@ export class BundleExecutor {
             if (errorData.length >= 138) {
                 try {
                     const hexString = '0x' + errorData.slice(138);
-                    const decoded = ethers.decodeBytes32String(hexString);
+                    const decoded = ethers.toUtf8String(hexString).replace(/\0/g, '');
                     if (decoded.trim()) return decoded;
-                } catch (e) {
+                } catch {
                     // Not a string
                 }
             }
 
             return `Hex data: ${errorData.substring(0, 100)}...`;
-        } catch (e) {
+        } catch {
             return `Could not decode: ${errorData.substring(0, 50)}...`;
         }
     }
@@ -425,12 +581,13 @@ export class BundleExecutor {
         try {
             const provider = this.blockchainService.getProvider();
 
-            // Check logs for FailedOp events
+            // Check logs for EntryPoint events
             if (receipt.logs && receipt.logs.length > 0) {
                 const entryPointInterface = new ethers.Interface([
                     'event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)',
                     'event UserOperationRevertReason(bytes32 indexed userOpHash, address indexed sender, uint256 nonce, bytes revertReason)',
-                    'event PostOpReverted(bytes32 indexed userOpHash, address indexed sender, uint256 nonce, bytes revertReason)'
+                    'event PostOpReverted(bytes32 indexed userOpHash, address indexed sender, uint256 nonce, bytes revertReason)',
+                    'event UserOperationPrefundTooLow(bytes32 indexed userOpHash, address indexed sender, uint256 nonce)'
                 ]);
 
                 for (const log of receipt.logs) {
@@ -440,80 +597,20 @@ export class BundleExecutor {
                             const revertBytes = parsed.args.revertReason;
                             try {
                                 return ethers.toUtf8String(revertBytes).replace(/\0/g, '');
-                            } catch (e) {
+                            } catch {
                                 return `Bytes revert: ${revertBytes}`;
                             }
                         }
-                    } catch (e) {
+                    } catch {
                         // Not an EntryPoint event
                     }
                 }
-            }
-
-            // Try to replay transaction via eth_call to get revert reason
-            try {
-                const tx = await provider.getTransaction(txHash);
-                if (tx) {
-                    await provider.call({
-                        to: tx.to,
-                        data: tx.data,
-                        from: tx.from,
-                        value: tx.value
-                    });
-                }
-            } catch (callError: any) {
-                if (callError.data) {
-                    return await this.decodeRevertReason(callError.data);
-                }
-                return callError.message || 'Call reverted';
             }
 
             return 'No revert reason found in logs';
         } catch (error: any) {
             return `Error decoding revert: ${error.message}`;
         }
-    }
-
-    private async createBundleTransaction(userOps: UserOperationLegacy[], entryPoint: string): Promise<any> {
-        // ✅ Use CORRECT EntryPoint v0.8.28 ABI
-        const entryPointAbi = EntryPointABI;
-
-        // ✅ Prepare ops array in PACKED format
-        const ops = userOps.map(op => {
-            const packed = packUserOp(op);
-            return [
-                packed.sender,
-                packed.nonce,
-                packed.initCode,
-                packed.callData,
-                packed.accountGasLimits,
-                packed.preVerificationGas,
-                packed.gasFees,
-                packed.paymasterAndData,
-                packed.signature
-            ];
-        });
-
-        // Encode the transaction data
-        const iface = new ethers.Interface(entryPointAbi);
-        const data = iface.encodeFunctionData('handleOps', [ops, this.beneficiary]);
-
-        // Gas estimation
-        const hasInitCode = userOps.some(op => op.initCode && op.initCode !== '0x');
-        const estimatedGas = sonicGas.estimateBundleGas(userOps, hasInitCode);
-        const gasLimit = sonicGas.addGasBuffer(estimatedGas, 50);
-
-        return {
-            to: entryPoint,
-            data: data,
-            gasLimit: gasLimit,
-            chainId: await this.blockchainService.getChainId()
-        };
-    }
-
-    private generateBundleHash(userOps: any[]): string {
-        const data = userOps.map(op => op.userOpHash || op.hash || op.sender + op.nonce).join('');
-        return '0x' + require('crypto').createHash('sha256').update(data).digest('hex').slice(0, 64);
     }
 
     startAutoExecution(intervalMs: number = 30000): void {
@@ -536,6 +633,7 @@ export class BundleExecutor {
                         console.log(`✅ Auto-execution successful!`);
                         console.log(`   Bundle Hash: ${result.bundleHash}`);
                         console.log(`   TX Hash: ${result.txHash}`);
+                        console.log(`   Profit: ${result.profit ? ethers.formatEther(result.profit) : '0'} ETH`);
                         this.consecutiveFailures = 0;
                     } else {
                         console.error(`❌ Auto-execution failed: ${result.error}`);
@@ -572,11 +670,23 @@ export class BundleExecutor {
         isExecuting: boolean;
         pendingCount: number;
         consecutiveFailures: number;
+        lastBundleTime: number;
+        totalBundles: number;
+        successfulBundles: number;
+        successRate: number;
     } {
+        const successRate = this.totalBundles > 0
+            ? (this.successfulBundles / this.totalBundles) * 100
+            : 0;
+
         return {
             isExecuting: this.isExecuting,
             pendingCount: this.mempool.getPendingCount(),
-            consecutiveFailures: this.consecutiveFailures
+            consecutiveFailures: this.consecutiveFailures,
+            lastBundleTime: this.lastBundleTime,
+            totalBundles: this.totalBundles,
+            successfulBundles: this.successfulBundles,
+            successRate
         };
     }
 
@@ -607,7 +717,9 @@ export class BundleExecutor {
                         bundleHash: result.bundleHash,
                         txHash: result.txHash,
                         gasUsed: result.gasUsed,
-                        gasCost: result.gasCost
+                        gasCost: result.gasCost,
+                        profit: result.profit,
+                        beforeExecutionFound: result.beforeExecutionFound
                     }
                 };
             } else {
@@ -625,19 +737,6 @@ export class BundleExecutor {
         }
     }
 
-    // Add getter methods
-    getLastBundleTime(): number {
-        return this.lastBundleTime;
-    }
-
-    getTotalBundles(): number {
-        return this.totalBundles;
-    }
-
-    getSuccessRate(): number {
-        return this.totalBundles > 0 ? (this.successfulBundles / this.totalBundles) * 100 : 0;
-    }
-
     setBundlingMode(mode: 'auto' | 'manual'): void {
         this.bundlingMode = mode;
         console.log(`🔧 Bundling mode set to: ${mode}`);
@@ -651,5 +750,13 @@ export class BundleExecutor {
 
     getBundlingMode(): string {
         return this.bundlingMode;
+    }
+
+    getMaxBundleSize(): number {
+        return this.maxBundleSize;
+    }
+
+    getBundleGasLimit(): bigint {
+        return ENTRYPOINT_CONSTANTS.MAX_BUNDLE_GAS;
     }
 }

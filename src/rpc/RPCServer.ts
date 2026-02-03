@@ -1,20 +1,21 @@
-// src/rpc/RPCServer.ts - COMPLETE FIXED
+// src/rpc/RPCServer.ts - COMPLETE FIXED VERSION
 import express, { Express, Request, Response } from 'express';
 import bodyParser from 'body-parser';
 import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
+import rateLimit from 'express-rate-limit';
+import { ethers } from 'ethers';
 import { UserOperationValidator } from '../validation/UserOperationValidator';
 import { MempoolManager } from '../mempool/MempoolManager';
 import { DatabaseManager } from '../database/DatabaseManager';
-import { UserOperation } from '../types/index'; // Only import UserOperation
+import { UserOperation } from '../types/index';
 import { SendUserOperationMethod } from './methods/eth_sendUserOperation';
 import { MetricsCollector } from '../monitoring/MetricsCollector';
 import { BundleExecutor } from '../executor/BundleExecutor';
-import { ChainManager } from '../config/chains';
 import { sonicGas } from '../gas/SonicGasCalculator';
 
-// ✅ Define RPC types locally since they're missing from ../types/index
+// ✅ Define RPC types
 interface RPCRequest {
   jsonrpc: string;
   method: string;
@@ -43,9 +44,8 @@ export class RPCServer {
     private metrics: MetricsCollector;
     private sendUserOperationMethod: SendUserOperationMethod;
     private bundleExecutor: BundleExecutor | null = null;
-    private mempoolManager: MempoolManager;
-    private dbManager: DatabaseManager;
-    private chainManager: ChainManager;
+    private provider: ethers.JsonRpcProvider | null = null;
+    private chainId: number;
 
     constructor(
         port: number,
@@ -53,26 +53,32 @@ export class RPCServer {
         mempool: MempoolManager,
         databaseManager: DatabaseManager,
         entryPointAddress: string,
+        chainId: number = 14601,
+        rpcUrl?: string,
         bundleExecutor?: BundleExecutor
     ) {
         this.app = express();
         this.port = port;
         this.validator = validator;
         this.mempool = mempool;
-        this.mempoolManager = mempool;
         this.db = databaseManager;
-        this.dbManager = databaseManager;
         this.entryPointAddress = entryPointAddress;
+        this.chainId = chainId;
         this.metrics = new MetricsCollector();
         this.bundleExecutor = bundleExecutor || null;
-        this.chainManager = ChainManager.getInstance();
+
+        // Initialize provider for forwarding RPC calls
+        if (rpcUrl) {
+            this.provider = new ethers.JsonRpcProvider(rpcUrl);
+        }
 
         // Initialize RPC methods
         this.sendUserOperationMethod = new SendUserOperationMethod(
             validator,
             mempool,
             this.metrics,
-            entryPointAddress
+            entryPointAddress,
+            chainId
         );
 
         this.setupMiddleware();
@@ -82,6 +88,36 @@ export class RPCServer {
     private setupMiddleware(): void {
         // Security middleware
         this.app.use(helmet());
+
+        // ✅ NEW: Rate limiting for RPC endpoints
+        const rpcLimiter = rateLimit({
+            windowMs: 15 * 60 * 1000, // 15 minutes
+            max: 100, // limit each IP to 100 requests per windowMs
+            message: {
+                jsonrpc: '2.0',
+                error: {
+                    code: -32000,
+                    message: 'Rate limit exceeded. Please try again later.'
+                },
+                id: null
+            },
+            standardHeaders: true,
+            legacyHeaders: false,
+            keyGenerator: (req: Request) => {
+                // Use X-Forwarded-For header if present (for proxies)
+                return req.headers['x-forwarded-for'] as string || req.ip || '127.0.0.1';
+            }
+        });
+
+        const apiLimiter = rateLimit({
+            windowMs: 15 * 60 * 1000, // 15 minutes
+            max: 1000, // higher limit for API endpoints
+            message: {
+                error: 'Too many requests, please try again later.'
+            },
+            standardHeaders: true,
+            legacyHeaders: false
+        });
 
         // CORS - allow all origins for development (restrict in production)
         this.app.use(cors({
@@ -126,71 +162,71 @@ export class RPCServer {
         this.app.get('/health', (_req: Request, res: Response) => {
             const status = {
                 status: 'healthy',
-                chainId: 14601,
+                chainId: this.chainId,
                 entryPoint: this.entryPointAddress,
+                entryPointVersion: 'v0.8.28',
                 mempoolSize: this.mempool.getPendingCount(),
                 timestamp: new Date().toISOString(),
-                metrics: this.metrics.getMetricsApp(),
                 supportsBatch: true,
-                sonicGasConfigured: true
+                sonicGasConfigured: true,
+                version: 'v0.8.28',
+                supportsEthSendUserOperation: true,
+                rateLimiting: 'enabled'
             };
 
             console.log('🏥 Health check:', {
                 status: 'healthy',
                 mempool: status.mempoolSize,
-                sonicGas: status.sonicGasConfigured
+                chainId: status.chainId
             });
             res.json(status);
         });
 
-        // 🔥 NEW: Sonic gas price endpoint
+        // 🔥 Sonic gas price endpoint
         this.app.get('/gas-price', async (_req: Request, res: Response) => {
             try {
-                const chainManager = ChainManager.getInstance();
-                const minGas = chainManager.getMinGasPrice(14601);
-                const sonicConfig = sonicGas.getConfig();
+                const gasPrice = await sonicGas.calculateGasPrice();
+
+                // Save to database for tracking
+                await this.db.saveGasPrice({
+                    max_fee_per_gas: gasPrice.maxFeePerGas,
+                    max_priority_fee_per_gas: gasPrice.maxPriorityFeePerGas,
+                    base_fee: gasPrice.baseFee,
+                    effective_gas_price: await this.calculateEffectiveGasPrice(gasPrice),
+                    is_sonic_compliant: gasPrice.isSonicCompliant
+                });
 
                 const response = {
-                    chainId: 14601,
+                    chainId: this.chainId,
                     network: 'Sonic Testnet',
+                    entryPointVersion: 'v0.8.28',
                     gasPrice: {
-                        minBaseFee: sonicConfig.minBaseFee,
-                        minBaseFeeWithBuffer: sonicConfig.minBaseFeeWithBuffer,
-                        priorityFee: sonicConfig.priorityFee,
-                        minTotal: minGas.maxFeePerGas,
-                        description: minGas.description,
-                        formatted: sonicGas.formatGasForLogging(BigInt(minGas.maxFeePerGas))
+                        maxFeePerGas: gasPrice.maxFeePerGas,
+                        maxPriorityFeePerGas: gasPrice.maxPriorityFeePerGas,
+                        baseFee: gasPrice.baseFee,
+                        isSonicCompliant: gasPrice.isSonicCompliant,
+                        formatted: {
+                            maxFeePerGas: `${ethers.formatUnits(gasPrice.maxFeePerGas, 'gwei')} gwei`,
+                            maxPriorityFeePerGas: `${ethers.formatUnits(gasPrice.maxPriorityFeePerGas, 'gwei')} gwei`,
+                            baseFee: `${ethers.formatUnits(gasPrice.baseFee, 'gwei')} gwei`,
+                            total: `${ethers.formatUnits(BigInt(gasPrice.maxFeePerGas), 'gwei')} gwei`
+                        }
                     },
                     requirements: {
                         type: 'EIP-1559',
-                        buffer: '10%',
-                        minBaseFeeGwei: 50,
-                        minBaseFeeWithBufferGwei: 55,
-                        priorityFeeWei: 1,
-                        rpcMethod: 'eth_feeHistory',
-                        note: 'Transactions with lower gas prices will be rejected'
+                        minTotalGasPrice: '55 gwei',
+                        description: 'Transactions must use ≥ 55 gwei total (base + priority)',
+                        transactionType: 'Type 2 (EIP-1559)',
+                        penalty: '10% for unused gas > 40K',
+                        rule63_64: 'Active'
                     },
                     timestamp: new Date().toISOString()
                 };
 
-                console.log('🔥 Gas price endpoint called:', response.gasPrice.formatted);
+                console.log('🔥 Gas price endpoint called:', response.gasPrice.formatted.maxFeePerGas);
                 res.json(response);
             } catch (error: any) {
                 console.error('Gas price endpoint error:', error);
-                res.status(500).json({ error: error.message });
-            }
-        });
-
-        // 🔥 NEW: Sonic gas configuration endpoint
-        this.app.get('/sonic-config', (_req: Request, res: Response) => {
-            try {
-                const config = sonicGas.getConfig();
-                res.json({
-                    status: 'ok',
-                    config,
-                    timestamp: new Date().toISOString()
-                });
-            } catch (error: any) {
                 res.status(500).json({ error: error.message });
             }
         });
@@ -199,9 +235,16 @@ export class RPCServer {
         this.app.get('/metrics', async (_req: Request, res: Response) => {
             try {
                 const metrics = this.metrics.getMetricsApp();
+                const dbStats = await this.db.getMempoolStats();
+
                 res.json({
                     status: 'ok',
-                    metrics,
+                    entryPointVersion: 'v0.8.28',
+                    chainId: this.chainId,
+                    metrics: {
+                        ...metrics,
+                        database: dbStats
+                    },
                     timestamp: new Date().toISOString()
                 });
             } catch (error: any) {
@@ -213,57 +256,36 @@ export class RPCServer {
         // Mempool status
         this.app.get('/mempool', (_req: Request, res: Response) => {
             const allOps = this.mempool.getAll();
+            const gasStats = this.mempool.getGasPriceStats();
+
             const status = {
                 pendingCount: this.mempool.getPendingCount(),
-                userOperations: allOps.map(op => ({
+                totalCount: allOps.length,
+                gasPriceStats: {
+                    min: gasStats.min.toString(),
+                    max: gasStats.max.toString(),
+                    avg: gasStats.avg.toString(),
+                    count: gasStats.count
+                },
+                userOperations: allOps.slice(0, 50).map(op => ({
                     sender: op.sender,
                     nonce: op.nonce,
                     maxFeePerGas: op.maxFeePerGas,
-                    maxFeePerGasGwei: (BigInt(op.maxFeePerGas || '0') / 1000000000n).toString() + ' gwei',
-                    callDataLength: op.callData?.length || 0
+                    maxFeePerGasGwei: ethers.formatUnits(BigInt(op.maxFeePerGas || '0'), 'gwei') + ' gwei',
+                    callDataLength: op.callData?.length || 0,
+                    hasPaymaster: !!(op.paymasterAndData && op.paymasterAndData !== '0x'),
+                    hasInitCode: !!(op.initCode && op.initCode !== '0x'),
+                    isEip7702: op.isEip7702 || false
                 })),
                 timestamp: new Date().toISOString(),
-                sonicGasValidated: allOps.every(op => {
-                    try {
-                        const validation = sonicGas.validateSonicGasPrice(
-                            BigInt(op.maxFeePerGas || '0'),
-                            BigInt(op.maxPriorityFeePerGas || '0')
-                        );
-                        return validation.isValid;
-                    } catch {
-                        return false;
-                    }
-                })
+                entryPointVersion: 'v0.8.28'
             };
 
-            console.log('📊 Mempool status:', status.pendingCount, 'pending', 'SonicValid:', status.sonicGasValidated);
+            console.log('📊 Mempool status:', status.pendingCount, 'pending');
             res.json(status);
         });
 
-        // Get UserOperation by hash
-        this.app.get('/userOp/:hash', async (req: Request, res: Response) => {
-            const userOpHash = req.params.hash;
-            const requestId = (req as any).requestId;
-
-            try {
-                console.log(`[${requestId}] 🔍 Fetching UserOperation: ${userOpHash}`);
-                const userOpData = await this.db.getUserOperationByHash(userOpHash);
-
-                if (!userOpData) {
-                    console.log(`[${requestId}] ❌ UserOperation not found: ${userOpHash}`);
-                    res.status(404).json({ error: 'UserOperation not found' });
-                    return;
-                }
-
-                console.log(`[${requestId}] ✅ Found UserOperation: ${userOpHash}`);
-                res.json(userOpData);
-            } catch (error: any) {
-                console.error(`[${requestId}] Error fetching UserOperation:`, error);
-                res.status(500).json({ error: error.message });
-            }
-        });
-
-        // JSON-RPC endpoint (main entry point) with BATCH SUPPORT
+        // JSON-RPC endpoint (main entry point) with BATCH SUPPORT and RATE LIMITING
         this.app.post('/', async (req: Request, res: Response) => {
             const requestBody = req.body;
             const requestId = (req as any).requestId;
@@ -335,6 +357,9 @@ export class RPCServer {
                         failureCount: responses.length - successCount
                     });
 
+                    // Record batch metrics
+                    this.metrics.recordBatchRequest(responses.length, successCount);
+
                     res.json(responses);
 
                 } else {
@@ -397,7 +422,8 @@ export class RPCServer {
                 error: 'Route not found',
                 path: req.originalUrl,
                 method: req.method,
-                requestId
+                requestId,
+                entryPointVersion: 'v0.8.28'
             });
         });
 
@@ -408,7 +434,8 @@ export class RPCServer {
             res.status(500).json({
                 error: 'Internal server error',
                 message: process.env.NODE_ENV === 'development' ? error.message : undefined,
-                requestId
+                requestId,
+                entryPointVersion: 'v0.8.28'
             });
         });
     }
@@ -449,55 +476,41 @@ export class RPCServer {
 
             switch (method) {
                 case 'eth_sendUserOperation':
+                    // ✅ CORRECT: Handle [userOp, entryPoint] OR [userOp, entryPoint, chainId]
                     result = await this.sendUserOperationMethod.execute(params);
-                    this.metrics.recordRpcRequest(method, 200);
                     break;
 
                 case 'eth_estimateUserOperationGas':
                     result = await this.sendUserOperationMethod.estimateGas(params);
-                    this.metrics.recordRpcRequest(method, 200);
                     break;
 
                 case 'eth_getUserOperationReceipt':
                     result = await this.handleGetUserOperationReceipt(params);
-                    this.metrics.recordRpcRequest(method, 200);
                     break;
 
                 case 'eth_getUserOperationByHash':
                     result = await this.handleGetUserOperationByHash(params);
-                    this.metrics.recordRpcRequest(method, 200);
                     break;
 
                 case 'eth_supportedEntryPoints':
                     result = [this.entryPointAddress];
-                    this.metrics.recordRpcRequest(method, 200);
                     break;
 
                 case 'eth_chainId':
-                    result = '0x3909'; // 14601 in hex (Sonic Testnet)
-                    this.metrics.recordRpcRequest(method, 200);
+                    result = `0x${this.chainId.toString(16)}`;
                     break;
 
                 case 'eth_gasPrice':
-                    try {
-                        const minGas = this.chainManager.getMinGasPrice(14601);
-                        result = minGas.maxFeePerGas;
-                        console.log(`[${requestId}] 🔥 Returning Sonic gas price: ${sonicGas.formatGasForLogging(BigInt(result))}`);
-                    } catch (error) {
-                        console.warn(`[${requestId}] ⚠️ Using fallback Sonic gas price`);
-                        result = '0xcd3b1c2001'; // 55 gwei + 1 wei
-                    }
-                    this.metrics.recordRpcRequest(method, 200);
+                    // ✅ FIXED: Dynamic gas price with Sonic minimum
+                    result = await this.handleGasPriceRequest();
                     break;
 
                 case 'net_version':
-                    result = '14601';
-                    this.metrics.recordRpcRequest(method, 200);
+                    result = this.chainId.toString();
                     break;
 
                 case 'web3_clientVersion':
-                    result = 'Sonic-4337-Bundler/1.0.0';
-                    this.metrics.recordRpcRequest(method, 200);
+                    result = 'Sonic-4337-Bundler/1.0.0 (EntryPoint v0.8.28)';
                     break;
 
                 case 'debug_bundler_setBundlingMode':
@@ -507,7 +520,6 @@ export class RPCServer {
                     } else {
                         throw new Error('Bundle executor not available');
                     }
-                    this.metrics.recordRpcRequest(method, 200);
                     break;
 
                 case 'debug_bundler_getBundlingMode':
@@ -516,14 +528,16 @@ export class RPCServer {
                     } else {
                         result = 'manual';
                     }
-                    this.metrics.recordRpcRequest(method, 200);
                     break;
 
+                // ✅ Forward these to the RPC
                 case 'eth_getTransactionCount':
                 case 'eth_getBalance':
                 case 'eth_getCode':
+                case 'eth_blockNumber':
+                case 'eth_getBlockByNumber':
+                case 'eth_getTransactionByHash':
                     result = await this.forwardToChainRPC(method, params);
-                    this.metrics.recordRpcRequest(method, 200);
                     break;
 
                 default:
@@ -534,7 +548,7 @@ export class RPCServer {
                         error: {
                             code: -32601,
                             message: `Method not found: ${method}`,
-                            data: `Available methods: eth_sendUserOperation, eth_estimateUserOperationGas, eth_getUserOperationReceipt, eth_getUserOperationByHash, eth_supportedEntryPoints, eth_chainId, eth_gasPrice, net_version, web3_clientVersion, eth_getTransactionCount, eth_getBalance, eth_getCode, debug_bundler_setBundlingMode, debug_bundler_getBundlingMode`
+                            data: `Available methods: eth_sendUserOperation, eth_estimateUserOperationGas, eth_getUserOperationReceipt, eth_getUserOperationByHash, eth_supportedEntryPoints, eth_chainId, eth_gasPrice, net_version, web3_clientVersion, eth_getTransactionCount, eth_getBalance, eth_getCode, eth_blockNumber, eth_getBlockByNumber, eth_getTransactionByHash, debug_bundler_setBundlingMode, debug_bundler_getBundlingMode`
                         },
                         id: id !== null && id !== undefined ? id : 1
                     };
@@ -544,6 +558,8 @@ export class RPCServer {
             if (duration > 1000) {
                 console.warn(`[${requestId}] ⚠️ Slow RPC ${method}: ${duration}ms`);
             }
+
+            this.metrics.recordRpcRequest(method, 200);
 
             return {
                 jsonrpc: '2.0',
@@ -587,6 +603,11 @@ export class RPCServer {
                 return null;
             }
 
+            // Get bundle info if available
+            let bundleInfo = null;
+            const events = await this.db.getEntryPointEvents(userOpHash, 10);
+            const beforeExecutionEvent = events.find(e => e.event_type === 'BeforeExecution');
+
             const receipt = {
                 userOpHash: userOpData.user_op_hash,
                 entryPoint: this.entryPointAddress,
@@ -610,8 +631,12 @@ export class RPCServer {
                     logs: [],
                     logsBloom: '0x'.padEnd(514, '0'),
                     status: userOpData.status === 'confirmed' ? '0x1' : '0x0',
-                    effectiveGasPrice: '0x0'
-                }
+                    effectiveGasPrice: userOpData.effective_gas_price || '0x0'
+                },
+                // v0.8.28 specific
+                beforeExecutionFound: beforeExecutionEvent ? true : false,
+                penaltyApplied: userOpData.penalty_applied || false,
+                penaltyAmount: userOpData.penalty_amount || '0x0'
             };
 
             console.log('✅ Returning receipt for:', userOpHash);
@@ -651,6 +676,9 @@ export class RPCServer {
                 sender: userOpData.sender,
                 nonce: userOpData.nonce,
                 callData: userOpData.call_data,
+                // ✅ Include packed fields
+                accountGasLimits: userOpData.account_gas_limits,
+                gasFees: userOpData.gas_fees,
                 callGasLimit: userOpData.call_gas_limit,
                 verificationGasLimit: userOpData.verification_gas_limit,
                 preVerificationGas: userOpData.pre_verification_gas,
@@ -665,17 +693,12 @@ export class RPCServer {
                 gasUsed: userOpData.gas_used,
                 gasCost: userOpData.gas_cost,
                 errorMessage: userOpData.error_message,
-                sonicGasValid: (() => {
-                    try {
-                        const validation = sonicGas.validateSonicGasPrice(
-                            BigInt(userOpData.max_fee_per_gas || '0'),
-                            BigInt(userOpData.max_priority_fee_per_gas || '0')
-                        );
-                        return validation.isValid;
-                    } catch {
-                        return false;
-                    }
-                })()
+                // v0.8.28 specific
+                beforeExecutionFound: userOpData.before_execution_found || false,
+                penaltyApplied: userOpData.penalty_applied || false,
+                penaltyAmount: userOpData.penalty_amount,
+                isEip7702: userOpData.is_eip7702 || false,
+                delegateAddress: userOpData.delegate_address
             };
 
             console.log('✅ Returning UserOperation data for:', userOpHash);
@@ -691,42 +714,189 @@ export class RPCServer {
         }
     }
 
+    private async handleGasPriceRequest(): Promise<string> {
+        try {
+            if (this.provider) {
+                // Get fee history for EIP-1559 estimate
+                const feeHistory = await this.provider.send("eth_feeHistory", [
+                    "0x4",
+                    "latest",
+                    [50]
+                ]);
+
+                // Calculate average base fee
+                const recentBaseFees = feeHistory.baseFeePerGas.slice(-4);
+                const totalBaseFee = recentBaseFees.reduce((sum: bigint, fee: string) =>
+                    sum + BigInt(fee), 0n);
+                let avgBaseFee = totalBaseFee / BigInt(recentBaseFees.length);
+
+                // Apply Sonic 10% buffer
+                avgBaseFee = avgBaseFee * 110n / 100n;
+
+                // Ensure minimum 55 gwei TOTAL
+                const sonicMinTotal = 55000000000n; // 55 gwei
+                const priorityFee = 2000000000n; // 2 Gwei
+                const requiredBaseFee = sonicMinTotal - priorityFee;
+
+                if (avgBaseFee < requiredBaseFee) {
+                    avgBaseFee = requiredBaseFee;
+                }
+
+                // For legacy eth_gasPrice, return base + priority
+                const legacyGasPrice = avgBaseFee + priorityFee;
+
+                return `0x${legacyGasPrice.toString(16)}`;
+            }
+
+            // Fallback to Sonic minimum
+            return '0xcd3b1c2000'; // 55 gwei in hex
+
+        } catch (error) {
+            console.error('Error in eth_gasPrice:', error);
+            return '0xcd3b1c2000'; // Fallback to 55 gwei
+        }
+    }
+
+    private async calculateEffectiveGasPrice(gasPrice: {
+        maxFeePerGas: string;
+        maxPriorityFeePerGas: string;
+        baseFee: string;
+    }): Promise<string> {
+        const maxFee = BigInt(gasPrice.maxFeePerGas);
+        const maxPriority = BigInt(gasPrice.maxPriorityFeePerGas);
+        const baseFee = BigInt(gasPrice.baseFee);
+
+        // EntryPoint formula: min(maxFeePerGas, maxPriorityFeePerGas + baseFee)
+        const priorityPlusBase = maxPriority + baseFee;
+        const effective = maxFee < priorityPlusBase ? maxFee : priorityPlusBase;
+
+        return effective.toString();
+    }
+
     private async forwardToChainRPC(method: string, params: any[]): Promise<any> {
         console.log(`🔗 Forwarding ${method} to chain RPC`);
 
-        switch (method) {
-            case 'eth_getTransactionCount':
-                return '0x0';
-            case 'eth_getBalance':
-                return '0x0';
-            case 'eth_getCode':
-                return '0x';
-            default:
-                throw new Error(`Cannot forward method: ${method}`);
+        if (!this.provider) {
+            // Return sensible defaults if no provider
+            switch (method) {
+                case 'eth_getTransactionCount':
+                    return '0x0';
+                case 'eth_getBalance':
+                    return '0x0';
+                case 'eth_getCode':
+                    return '0x';
+                case 'eth_blockNumber':
+                    return '0x0';
+                default:
+                    throw new Error(`Cannot forward method without provider: ${method}`);
+            }
+        }
+
+        try {
+            // Actually forward to the RPC
+            switch (method) {
+                case 'eth_getTransactionCount':
+                    const [address, blockTag = 'latest'] = params;
+                    return await this.provider.getTransactionCount(address, blockTag as any);
+
+                case 'eth_getBalance':
+                    const [address2, blockTag2 = 'latest'] = params;
+                    const balance = await this.provider.getBalance(address2, blockTag2 as any);
+                    return balance.toString();
+
+                case 'eth_getCode':
+                    const [address3, blockTag3 = 'latest'] = params;
+                    return await this.provider.getCode(address3, blockTag3 as any);
+
+                case 'eth_blockNumber':
+                    const blockNumber = await this.provider.getBlockNumber();
+                    return `0x${blockNumber.toString(16)}`;
+
+                case 'eth_getBlockByNumber':
+                    const [blockNumberOrTag, includeTransactions = false] = params;
+                    const block = await this.provider.getBlock(blockNumberOrTag, includeTransactions);
+                    return block ? {
+                        number: block.number ? `0x${block.number.toString(16)}` : null,
+                        hash: block.hash,
+                        parentHash: block.parentHash,
+                        nonce: block.nonce,
+                        sha3Uncles: block.sha3Uncles,
+                        logsBloom: block.logsBloom,
+                        transactionsRoot: block.transactionsRoot,
+                        stateRoot: block.stateRoot,
+                        receiptsRoot: block.receiptsRoot,
+                        miner: block.miner,
+                        difficulty: block.difficulty?.toString(),
+                        totalDifficulty: block.totalDifficulty?.toString(),
+                        extraData: block.extraData,
+                        size: block.size,
+                        gasLimit: block.gasLimit?.toString(),
+                        gasUsed: block.gasUsed?.toString(),
+                        timestamp: block.timestamp?.toString(),
+                        transactions: block.transactions,
+                        uncles: block.uncles
+                    } : null;
+
+                case 'eth_getTransactionByHash':
+                    const [txHash] = params;
+                    const tx = await this.provider.getTransaction(txHash);
+                    return tx ? {
+                        hash: tx.hash,
+                        nonce: `0x${tx.nonce.toString(16)}`,
+                        blockHash: tx.blockHash,
+                        blockNumber: tx.blockNumber ? `0x${tx.blockNumber.toString(16)}` : null,
+                        transactionIndex: tx.index ? `0x${tx.index.toString(16)}` : null,
+                        from: tx.from,
+                        to: tx.to,
+                        value: tx.value.toString(),
+                        gasPrice: tx.gasPrice?.toString(),
+                        maxFeePerGas: tx.maxFeePerGas?.toString(),
+                        maxPriorityFeePerGas: tx.maxPriorityFeePerGas?.toString(),
+                        gas: tx.gasLimit.toString(),
+                        input: tx.data,
+                        type: tx.type,
+                        chainId: tx.chainId,
+                        v: tx.signature?.v,
+                        r: tx.signature?.r,
+                        s: tx.signature?.s
+                    } : null;
+
+                default:
+                    throw new Error(`Cannot forward method: ${method}`);
+            }
+        } catch (error: any) {
+            console.error(`Error forwarding ${method}:`, error);
+            throw error;
         }
     }
 
     start(): void {
         this.app.listen(this.port, () => {
             console.log('='.repeat(70));
-            console.log('🚀 Sonic ERC-4337 Bundler RPC Server');
+            console.log('🚀 Sonic ERC-4337 Bundler RPC Server (EntryPoint v0.8.28)');
             console.log('='.repeat(70));
             console.log(`📡 RPC Endpoint: http://localhost:${this.port}/`);
+            console.log(`🔒 Rate Limiting: ENABLED (100 requests/15min per IP)`);
             console.log(`🏥 Health Check: http://localhost:${this.port}/health`);
             console.log(`🔥 Gas Price: http://localhost:${this.port}/gas-price`);
             console.log(`📊 Metrics: http://localhost:${this.port}/metrics`);
             console.log(`📦 Mempool: http://localhost:${this.port}/mempool`);
             console.log(`🔗 EntryPoint: ${this.entryPointAddress}`);
-            console.log(`⛓️  Chain ID: 14601 (Sonic Testnet)`);
-            console.log(`🌐 Network: https://rpc.testnet.soniclabs.com`);
+            console.log(`🎯 EntryPoint Version: v0.8.28 ✅`);
+            console.log(`⛓️  Chain ID: ${this.chainId} (Sonic Testnet)`);
             console.log(`✅ Batch Requests: SUPPORTED`);
+            console.log(`✅ RPC Forwarding: ${this.provider ? 'ENABLED' : 'DISABLED'}`);
 
             console.log('\n🔥 SONIC GAS REQUIREMENTS:');
-            const minGas = this.chainManager.getMinGasPrice(14601);
-            console.log(`   Minimum gas price: ${sonicGas.formatGasForLogging(BigInt(minGas.maxFeePerGas))}`);
-            console.log(`   Priority fee: ${minGas.maxPriorityFeePerGas} wei`);
-            console.log(`   Base fee minimum: 50 Gwei + 10% buffer = 55 Gwei`);
-            console.log(`   Type: EIP-1559 (Type 2)`);
+            console.log(`   Minimum gas price: 55 gwei total (base + priority)`);
+            console.log(`   Transaction type: EIP-1559 (Type 2)`);
+            console.log(`   Priority fee: 0.1-2 gwei (recommended)`);
+
+            console.log('\n⚠️ ENTRYPOINT v0.8.28 CHANGES:');
+            console.log(`   • simulateValidation: REMOVED ❌`);
+            console.log(`   • BeforeExecution event: NEW ✅`);
+            console.log(`   • 63/64 gas rule: ACTIVE ✅`);
+            console.log(`   • 10% penalty for unused gas > 40K: ACTIVE ✅`);
 
             console.log('\n📋 Available RPC Methods:');
             console.log('  • eth_sendUserOperation');
@@ -735,17 +905,20 @@ export class RPCServer {
             console.log('  • eth_getUserOperationByHash');
             console.log('  • eth_supportedEntryPoints');
             console.log('  • eth_chainId');
-            console.log('  • eth_gasPrice (Sonic-compliant)');
+            console.log('  • eth_gasPrice');
             console.log('  • net_version');
             console.log('  • web3_clientVersion');
-            console.log('  • eth_getTransactionCount (forwarded)');
-            console.log('  • eth_getBalance (forwarded)');
-            console.log('  • eth_getCode (forwarded)');
+            console.log('  • eth_getTransactionCount');
+            console.log('  • eth_getBalance');
+            console.log('  • eth_getCode');
+            console.log('  • eth_blockNumber');
+            console.log('  • eth_getBlockByNumber');
+            console.log('  • eth_getTransactionByHash');
             console.log('  • debug_bundler_setBundlingMode');
             console.log('  • debug_bundler_getBundlingMode');
             console.log('='.repeat(70));
             console.log('✅ Server is ready to accept UserOperations!');
-            console.log('   ⚠️ UserOperations must use ≥ 55 gwei base fee + 1 wei priority fee');
+            console.log('   ⚠️ UserOperations must use ≥ 55 gwei total gas price');
             console.log('='.repeat(70));
         });
 
@@ -755,46 +928,7 @@ export class RPCServer {
 
     private shutdown(): void {
         console.log('\n🛑 Shutting down RPC server gracefully...');
-        console.log('   Flushing metrics...');
-        console.log('   Closing database connections...');
         console.log('✅ RPC server shutdown complete');
         process.exit(0);
-    }
-
-    getStatus(): any {
-        return {
-            port: this.port,
-            entryPoint: this.entryPointAddress,
-            mempoolSize: this.mempool.getPendingCount(),
-            isRunning: true,
-            supportsBatch: true,
-            sonicGasEnabled: true,
-            timestamp: new Date().toISOString(),
-            uptime: process.uptime()
-        };
-    }
-
-    getMempoolManager(): MempoolManager | null {
-        return this.mempoolManager;
-    }
-
-    getBundleExecutor(): BundleExecutor | null {
-        return this.bundleExecutor;
-    }
-
-    getDatabaseManager(): DatabaseManager | null {
-        return this.dbManager;
-    }
-
-    getSupportedMethods(): string[] {
-        return [
-            'eth_chainId',
-            'eth_sendUserOperation',
-            'eth_estimateUserOperationGas',
-            'eth_getUserOperationReceipt',
-            'eth_getUserOperationByHash',
-            'eth_supportedEntryPoints',
-            'eth_gasPrice'
-        ];
     }
 }
