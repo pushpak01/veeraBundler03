@@ -1,6 +1,11 @@
 // src/paymaster/PaymasterService.ts - FINAL WORKING VERSION
 import { ethers } from 'ethers';
-import { PaymasterValidation } from '../types/index';
+interface PaymasterValidation {
+    isValid: boolean;
+    error?: string;
+    context?: string;
+    validationData?: string;
+}
 
 // Type-safe contract interface
 interface VPaymasterContract extends ethers.BaseContract {
@@ -38,7 +43,7 @@ export class PaymasterService {
         // VPaymaster ABI
         const VPAYMASTER_ABI = [
             // Core functions
-            "function validatePaymasterUserOp(tuple(address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature) userOp, bytes32 userOpHash, uint256 maxCost) external returns (bytes memory context, uint256 validationData)",
+            "function validatePaymasterUserOp((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes) calldata userOp, bytes32 userOpHash, uint256 maxCost) external returns (bytes memory context, uint256 validationData)",
             "function postOp(uint8 mode, bytes calldata context, uint256 actualGasCost, uint256 actualUserOpFeePerGas) external",
 
             // Deposit management

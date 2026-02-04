@@ -93,7 +93,7 @@ export class SendUserOperationMethod {
         }
 
         // ✅ NEW: Record format type in metrics
-        this.metrics.recordUserOpReceived(formattedUserOp, hasPackedFields ? 'packed' : 'unpacked');
+        this.metrics.recordUserOpReceived(formattedUserOp);
 
         // Warn about v0.8.28 changes
         console.log('\n⚠️ EntryPoint v0.8.28 Warnings:');
@@ -186,10 +186,6 @@ export class SendUserOperationMethod {
         console.log(`   Call Gas Limit: ${gasEstimate.callGasLimit}`);
         console.log(`   Verification Gas Limit: ${gasEstimate.verificationGasLimit}`);
         console.log(`   PreVerification Gas: ${gasEstimate.preVerificationGas}`);
-        if (gasEstimate.paymasterVerificationGasLimit) {
-            console.log(`   Paymaster Verification Gas: ${gasEstimate.paymasterVerificationGasLimit}`);
-            console.log(`   Paymaster PostOp Gas: ${gasEstimate.paymasterPostOpGasLimit}`);
-        }
         console.log(`   Total Estimate: ${gasEstimate.totalEstimate}`);
         console.log(`   Note: ${gasEstimate.note}`);
         console.log(`   ⚠️ Includes v0.8.28 overhead (63/64 rule + 10% penalty)`);
@@ -199,8 +195,6 @@ export class SendUserOperationMethod {
             preVerificationGas: gasEstimate.preVerificationGas,
             verificationGasLimit: gasEstimate.verificationGasLimit,
             callGasLimit: gasEstimate.callGasLimit,
-            paymasterVerificationGasLimit: gasEstimate.paymasterVerificationGasLimit || '0x0',
-            paymasterPostOpGasLimit: gasEstimate.paymasterPostOpGasLimit || '0x0'
         };
     }
 

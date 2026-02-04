@@ -15,7 +15,7 @@ import { SonicGasCalculator } from '../gas/SonicGasCalculator';
 // ✅ CORRECTED ENTRYPOINT v0.8.28 ABI (FIXED calldata and payable)
 const ENTRY_POINT_ABI = [
     // Core functions
-    "function handleOps(tuple(address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature)[] calldata ops, address payable beneficiary) external",
+    "function handleOps((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)[] calldata ops, address payable beneficiary) external",
 
     // Aggregated ops
     "function handleAggregatedOps(tuple(tuple(address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature)[] userOps, address aggregator, bytes signature)[] calldata opsPerAggregator, address payable beneficiary) external",
@@ -405,7 +405,7 @@ export class BlockchainService {
             let gasEstimate = 0n;
             for (const opa of opsPerAggregator) {
                 const bundleGas = this.sonicGas.estimateBundleGas(opa.userOps);
-                gasEstimate += bundleGas.totalGas;
+                gasEstimate += BigInt(bundleGas.totalGas);
             }
 
             gasEstimate = this.sonicGas.applySixtyThreeSixtyFourRule(gasEstimate);

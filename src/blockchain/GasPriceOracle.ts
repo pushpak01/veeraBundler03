@@ -1,3 +1,4 @@
+// src/blockchain/GasPriceOracle.ts
 import { ethers } from 'ethers';
 import { sonicGas } from '../gas/SonicGasCalculator';
 
@@ -29,7 +30,7 @@ export class GasPriceOracle {
 
     try {
       // Use the centralized Sonic gas calculator
-      const gasPrice = await sonicGas.calculateGasPrice(this.provider);
+      const gasPrice = await sonicGas.calculateGasPrice();
       
       // Cache the result
       this.gasPriceCache = {
@@ -56,7 +57,7 @@ export class GasPriceOracle {
     callGasLimit: string;
   }> {
     // Use the centralized Sonic gas calculator
-    return sonicGas.calculateUserOpGas(userOp);
+    return sonicGas.estimateUserOperationGas(userOp, false);
   }
 
   // Helper method to get Sonic config for debugging

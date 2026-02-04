@@ -76,6 +76,10 @@ export interface UserOperation {
     paymasterPostOpGasLimit?: string;
     paymasterData?: string;
 
+    // ✅ ADDED: Missing packed fields for TypeScript
+    accountGasLimits?: string;
+    gasFees?: string;
+
     // Signature
     signature: string;
 
@@ -90,6 +94,21 @@ export interface UserOperation {
     blockNumber?: number;
     errorMessage?: string;
     validationData?: string;
+}
+
+// ✅ ADDED: GasEstimate interface for UserOperationValidator
+export interface GasEstimate {
+    callGasLimit: bigint;
+    verificationGasLimit: bigint;
+    preVerificationGas: bigint;
+    maxFeePerGas: bigint;
+    maxPriorityFeePerGas: bigint;
+
+    // ✅ ADDED: Missing optional fields
+    paymasterVerificationGasLimit?: bigint;
+    paymasterPostOpGasLimit?: bigint;
+    totalEstimate?: bigint;
+    note?: string;
 }
 
 // EntryPoint validation result structure
@@ -580,8 +599,8 @@ export type EntryPointErrorCode = keyof typeof ENTRYPOINT_ERROR_CODES;
 
 export const SONIC_CONTRACTS = {
     ENTRY_POINT: '0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108',
-    ACCOUNT_FACTORY: '0xecf06AE3CbE6bfF2e64450C626ddbbfF03c409dA',
-    NICKNAME_REGISTRY: '0xEeC1060358CF94a71d9D8eF07914F81524C780E1',
-    PAYMASTER: '0xF3f5e8c291f6bA20301913468ab38f61F619aa7E',
+    ACCOUNT_FACTORY: '0x9047b06D571a07289851bD4b8DFE60B53AbFBFaE',
+    NICKNAME_REGISTRY: '0xf3cd1115baf8F1825EFa6684fD23664d8d6F22bF',
+    PAYMASTER: '0x8EF70aC061Fd9AaE38Ac4e0Aabb5DBe5F99c0Eb7',
     CREATOR_REGISTRY: '0xcE15C8A3AE043F3137608eb09BC1F6832Cb4F352'
 } as const;

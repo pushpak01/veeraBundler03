@@ -358,7 +358,7 @@ export class RPCServer {
                     });
 
                     // Record batch metrics
-                    this.metrics.recordBatchRequest(responses.length, successCount);
+                    this.metrics.recordRpcRequest('batch', 200);
 
                     res.json(responses);
 
@@ -820,21 +820,15 @@ export class RPCServer {
                         hash: block.hash,
                         parentHash: block.parentHash,
                         nonce: block.nonce,
-                        sha3Uncles: block.sha3Uncles,
-                        logsBloom: block.logsBloom,
-                        transactionsRoot: block.transactionsRoot,
                         stateRoot: block.stateRoot,
                         receiptsRoot: block.receiptsRoot,
                         miner: block.miner,
                         difficulty: block.difficulty?.toString(),
-                        totalDifficulty: block.totalDifficulty?.toString(),
                         extraData: block.extraData,
-                        size: block.size,
                         gasLimit: block.gasLimit?.toString(),
                         gasUsed: block.gasUsed?.toString(),
                         timestamp: block.timestamp?.toString(),
                         transactions: block.transactions,
-                        uncles: block.uncles
                     } : null;
 
                 case 'eth_getTransactionByHash':
